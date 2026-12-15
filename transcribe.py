@@ -10,8 +10,6 @@ import os
 import subprocess
 import sys
 
-import numpy as np
-
 MODEL_PATH = os.environ.get("VIDEO_DISTILL_WHISPER_MODEL", "tiny")
 WHISPER_PY = os.environ.get("VIDEO_DISTILL_WHISPER_PY", sys.executable)
 
@@ -23,20 +21,39 @@ LOW_CONFIDENCE_WORD_PROB = 0.5  # a segment is low-confidence if any
 NO_SPEECH_PROB = 0.9            # no_speech_prob above this -> likely music/silence
 
 
-def extract_audio_pcm(video_path, sr=16000):
-    """ffmpeg -> raw float32 little-endian PCM, mono, 16kHz."""
+def has_audio_stream(video_path):
+    """True if the file has at least one audio stream."""
+    r = subprocess.run(
+        ["ffprobe", "-v", "error", "-select_streams", "a",
+         "-show_entries", "stream=index", "-of", "csv=p=0", video_path],
+        capture_output=True, text=True, encoding="utf-8",
+        errors="replace", timeout=60)
+    return r.returncode == 0 and bool(r.stdout.strip())
+
+
+def extract_audio_pcm(video_path, sr=16000, duration=None):
+    """ffmpeg -> raw float32 little-endian PCM, mono, 16kHz.
+
+    No audio track is a normal input shape (silent/screen-recorded
+    video), not an error: return an empty array and let the caller
+    take the no_audio path."""
+    import numpy as np
+    if not has_audio_stream(video_path):
+        return np.zeros(0, dtype=np.float32), sr
     cmd = ["ffmpeg", "-v", "error", "-i", video_path,
            "-vn", "-ar", str(sr), "-ac", "1", "-f", "f32le", "-"]
-    r = subprocess.run(cmd, capture_output=True, timeout=600)
+    timeout = max(600, int((duration or 0) * 2) + 60)
+    r = subprocess.run(cmd, capture_output=True, timeout=timeout)
     if r.returncode != 0:
-        raise RuntimeError(f"ffmpeg audio extract failed: {r.stderr.decode()[:300]}")
+        raise RuntimeError("ffmpeg audio extract failed: "
+                           + r.stderr.decode("utf-8", "replace")[-300:])
     return np.frombuffer(r.stdout, dtype=np.float32), sr
 
 
-def transcribe(video_path, model_path=MODEL_PATH):
+def transcribe(video_path, model_path=MODEL_PATH, duration=None):
     """Return (segments, info). segments: [{start, end, text,
     avg_logprob, no_speech_prob, low_confidence}]."""
-    audio, sr = extract_audio_pcm(video_path)
+    audio, sr = extract_audio_pcm(video_path, duration=duration)
     if len(audio) == 0:
         return [], {"duration": 0.0, "language": None, "no_audio": True}
     script = (
@@ -64,11 +81,18 @@ def transcribe(video_path, model_path=MODEL_PATH):
         "        'low_prob_words': low_words, 'words': words})\n"
         "print(json.dumps(out, ensure_ascii=False))\n"
     )
+    # memoryview avoids a second full copy of the PCM (1h ~= 230MB).
+    # Timeout scales with duration: tiny on CPU is faster than
+    # realtime, but a fixed cap killed long videos mid-run.
+    timeout = max(900, int((duration or 0) * 4) + 120)
     r = subprocess.run([WHISPER_PY, "-c", script],
-                       input=audio.tobytes(), capture_output=True, timeout=900)
+                       input=memoryview(audio), capture_output=True,
+                       timeout=timeout)
     if r.returncode != 0:
-        raise RuntimeError(f"faster-whisper failed: {r.stderr.decode()[:500]}")
-    out = __import__("json").loads(r.stdout.decode())
+        # The real error is at the END of the traceback, not the head.
+        raise RuntimeError("faster-whisper failed: "
+                           + r.stderr.decode("utf-8", "replace")[-800:])
+    out = __import__("json").loads(r.stdout.decode("utf-8", "replace"))
     segs = out["segments"]
     for s in segs:
         s["low_confidence"] = (s["min_word_prob"] is not None

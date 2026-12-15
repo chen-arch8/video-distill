@@ -26,6 +26,7 @@ via pip works (PyPI reachable at ~2.4MB/s) and is far more accurate
 on Chinese video subtitles anyway.
 """
 import difflib
+import glob
 import json
 import os
 import subprocess
@@ -58,20 +59,41 @@ def ocr_density(duration):
     return 2.0
 
 
+def ocr_step(duration, max_frames=400, extra_times=None):
+    """Effective grid step. The density step is diluted for long
+    videos so the frame budget covers the WHOLE video: the old code
+    capped at max_frames by truncation, silently OCR-ing only the
+    first ~13 minutes of an hour-long video."""
+    step = ocr_density(duration)
+    n_extra = len([et for et in (extra_times or [])
+                   if 0.2 < et < duration - 0.2])
+    budget = max(1, max_frames - n_extra)
+    span = max(0.0, duration - 0.45)
+    if span / step > budget:
+        step = span / budget
+    return step
+
+
 def ocr_times(duration, max_frames=400, extra_times=None):
     """Sample times for OCR frames. Dense grid + any extra times
     (keyframe/scene times -- subtitle flashes often change on a cut
-    and can be shorter than the grid step)."""
-    step = ocr_density(duration)
+    and can be shorter than the grid step). Covers the full duration
+    within the frame budget (see ocr_step); never tail-truncated."""
+    step = ocr_step(duration, max_frames, extra_times)
     times = []
     t = 0.25
-    while t < duration - 0.2 and len(times) < max_frames:
+    while t < duration - 0.2:
         times.append(round(t, 2))
         t += step
     for et in (extra_times or []):
         if 0.2 < et < duration - 0.2:
             times.append(round(float(et), 2))
-    return sorted(set(times))[:max_frames]
+    times = sorted(set(times))
+    if len(times) > max_frames:
+        # thin evenly across the whole span, never cut the tail
+        thin = len(times) / float(max_frames)
+        times = [times[int(i * thin)] for i in range(max_frames)]
+    return times
 
 
 def _band_signature(path):
@@ -152,6 +174,15 @@ def extract_ocr_frames(video_path, times, out_dir, width=480, step=None):
     """
     import subprocess
     os.makedirs(out_dir, exist_ok=True)
+    # Clear stale frames from earlier runs/videos in this dir; names
+    # are time-based, so a different video's frame at the same time
+    # would otherwise be OCR'd as this video's.
+    for stale in glob.glob(os.path.join(out_dir, "ocr_*.jpg")) + \
+            glob.glob(os.path.join(out_dir, "grid_*.jpg")):
+        try:
+            os.remove(stale)
+        except OSError:
+            pass
     times = sorted(set(times))
     if step is None:
         from collections import Counter
@@ -168,7 +199,9 @@ def extract_ocr_frames(video_path, times, out_dir, width=480, step=None):
         cmd = ["ffmpeg", "-v", "error", "-ss", str(t), "-i", video_path,
                "-frames:v", "1", "-vf", f"scale={width}:-1",
                "-q:v", "4", "-y", dest]
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+        r = subprocess.run(cmd, capture_output=True, text=True,
+                           encoding="utf-8", errors="replace",
+                           timeout=120)
         if r.returncode == 0:
             out.append((t, dest))
 
@@ -191,14 +224,19 @@ def extract_ocr_frames(video_path, times, out_dir, width=480, step=None):
             # An extra time within 0.011s of a grid time is served by
             # that grid frame instead of its own extraction.
             fps = 1.0 / step
-            tmp_pat = os.path.join(out_dir, "grid_%04d.jpg")
+            # pid in the temp pattern: concurrent runs sharing an
+            # output dir must not overwrite each other's grid frames
+            tmp_pat = os.path.join(out_dir, f"grid_{os.getpid()}_%04d.jpg")
             cmd = ["ffmpeg", "-v", "error", "-ss", "0.25", "-i", video_path,
                    "-vf", f"fps={fps},scale={width}:-1",
                    "-frames:v", str(len(grid)), "-q:v", "4", "-y", tmp_pat]
-            r = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+            r = subprocess.run(cmd, capture_output=True, text=True,
+                               encoding="utf-8", errors="replace",
+                               timeout=max(300, len(grid) * 2))
             if r.returncode == 0:
                 for i, t in enumerate(grid):
-                    tmp = os.path.join(out_dir, f"grid_{i + 1:04d}.jpg")
+                    tmp = os.path.join(
+                        out_dir, f"grid_{os.getpid()}_{i + 1:04d}.jpg")
                     if os.path.exists(tmp):
                         dest = os.path.join(out_dir, f"ocr_{t:07.2f}s.jpg")
                         os.replace(tmp, dest)
@@ -255,9 +293,12 @@ def run_ocr(image_paths):
         "print(json.dumps(out, ensure_ascii=False))\n"
     )
     r = subprocess.run([OCR_PY, "-c", script] + list(image_paths),
-                       capture_output=True, text=True, timeout=1800)
+                       capture_output=True, text=True,
+                       encoding="utf-8", errors="replace",
+                       timeout=max(1800, len(image_paths) * 5))
     if r.returncode != 0:
-        raise RuntimeError(f"RapidOCR failed: {r.stderr.strip()[:400]}")
+        raise RuntimeError(
+            f"RapidOCR failed: {r.stderr.strip()[-400:]}")
     return json.loads(r.stdout)
 
 
@@ -306,8 +347,12 @@ def group_lines(observations, step):
     line minutes apart is far outside that window)."""
     lines = []
     for t, text, score in observations:
+        # Gap threshold: consecutive sightings of a lingering line are
+        # one step apart. A wider gap means at least one blank sample
+        # between sightings -- a genuinely repeated line ("好" ...
+        # "好") must stay two lines, not merge into one.
         if (lines and _norm(lines[-1]["text"]) == _norm(text)
-                and t - lines[-1]["end"] <= step * 2 + 0.3):
+                and t - lines[-1]["end"] <= step * 1.6):
             lines[-1]["end"] = t
             lines[-1]["max_score"] = max(lines[-1]["max_score"], score)
             lines[-1]["n_frames"] += 1
@@ -315,11 +360,17 @@ def group_lines(observations, step):
             lines.append({"start": t, "end": t, "text": text,
                           "max_score": score, "n_frames": 1})
     merged = []
-    for ln in lines:
+    for idx, ln in enumerate(lines):
         hit = None
         for m in merged:
+            # Crossfade merge only when a DIFFERENT line sits between
+            # the fragments in the original order (A B A). Adjacent
+            # same-text lines separated by a blank gap are repeats.
+            between = any(_norm(x["text"]) != _norm(ln["text"])
+                          for x in lines[:idx]
+                          if x["start"] >= m["end"])
             if (_norm(m["text"]) == _norm(ln["text"])
-                    and ln["start"] - m["end"] <= 1.0):
+                    and ln["start"] - m["end"] <= 1.0 and between):
                 hit = m
                 break
         if hit is None:

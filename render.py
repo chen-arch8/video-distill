@@ -75,8 +75,10 @@ def render(meta, segments, keyframes, duration, transcript_source,
     if meta.get("author"):
         lines.append(f"- 作者: {meta['author']}"
                      + (f" | 发布: {meta['pubdate']}" if meta.get("pubdate") else ""))
+    stat = meta.get("stat") if isinstance(meta.get("stat"), dict) else {}
     lines.append(f"- 时长: {fmt_time(duration)} ({duration:.1f}s)"
-                 + (f" | 播放 {meta['stat']['view']}" if meta.get("stat") else ""))
+                 + (f" | 播放 {stat['view']}" if stat.get("view") is not None
+                    else ""))
     lines.append(f"- 转写来源: {transcript_source}")
     lines.append(f"- 关键帧: {len(keyframes)} 张"
                  f" (场景切换 {len(scene_times)} 张 + 均匀采样 "
@@ -122,15 +124,19 @@ def render(meta, segments, keyframes, duration, transcript_source,
                                   + "、".join(s.get("low_prob_words") or ["?"])
                                   for s in low_conf) + ")")
     if meta.get("platform") == "bilibili":
-        lines.append("- OCR 不可用 (本机无 tesseract): 画面内文字未提取")
+        lines.append("- OCR 未跑 (Bilibili 未下载原片): 画面内文字未提取")
         lines.append("- 关键帧为均匀采样, 非场景切换检测 (Bilibili 未下载原片)")
     elif ocr_report is not None:
         if ocr_report.get("skipped_no_subtitles"):
-            lines.append(f"- OCR 探查 {ocr_report['frames']} 帧无烧录字幕, "
-                         f"跳过全量 OCR (纯音乐/无字幕视频)")
+            lines.append(f"- OCR 探查 {ocr_report['frames']} 帧未发现烧录字幕, "
+                         f"跳过全量 OCR (探查点之间的小段字幕可能漏检)")
         else:
-            lines.append(f"- OCR 已跑 (RapidOCR PP-OCRv4, {ocr_report['frames']} 帧, "
-                         f"烧录字幕 {len(ocr_report['lines'])} 行): "
+            cov = ocr_report.get("coverage_s")
+            cov_txt = (f", 覆盖 {fmt_time(cov[0])}–{fmt_time(cov[1])}"
+                       f" (采样步长 {ocr_report.get('step_s')}s)"
+                       if cov else "")
+            lines.append(f"- OCR 已跑 (RapidOCR PP-OCRv4, {ocr_report['frames']} 帧"
+                         f"{cov_txt}, 烧录字幕 {len(ocr_report['lines'])} 行): "
                          f"修正 {len(ocr_report['corrected'])} 段, "
                          f"补录 {len(ocr_report['added'])} 段, "
                          f"双方一致 {ocr_report['confirmed']} 段"
@@ -161,7 +167,8 @@ def render(meta, segments, keyframes, duration, transcript_source,
            f"{stats['est_distilled_tokens']} vs naive {stats['est_naive_tokens']} "
            f"({stats['est_saving_pct']}% saving; {stats['assumptions']}) -->\n")
 
-    with open(os.path.join(out_dir, "distill.md"), "w") as f:
+    with open(os.path.join(out_dir, "distill.md"), "w",
+              encoding="utf-8") as f:
         f.write(md)
     index = {"meta": meta, "duration": duration,
              "transcript_source": transcript_source,
@@ -170,6 +177,7 @@ def render(meta, segments, keyframes, duration, transcript_source,
              "low_confidence_segments": len(low_conf),
              "ocr": ocr_report,
              "compactness": stats}
-    with open(os.path.join(out_dir, "index.json"), "w") as f:
+    with open(os.path.join(out_dir, "index.json"), "w",
+              encoding="utf-8") as f:
         json.dump(index, f, ensure_ascii=False, indent=2)
     return stats
